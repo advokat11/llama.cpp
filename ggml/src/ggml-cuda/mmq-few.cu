@@ -1666,9 +1666,14 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         return has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_wmma_ncols_range(type, cc).x;
     }
 
-    if (cc == GGML_CUDA_CC_TURING && turing_mma_available(cc) && !has_ids && ne00 >= 16*QK_K &&
-            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)) {
-        return MMQ_FEW_NCOLS;
+    if (cc == GGML_CUDA_CC_TURING && turing_mma_available(cc) && !has_ids) {
+        switch (type) { // tuned on Quadro RTX 6000 (IQ4_XS)
+            case GGML_TYPE_IQ4_XS: return ne00 >= 8*QK_K ? 3 : 0;
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:   return ne00 >= 16*QK_K ? MMQ_FEW_NCOLS : 0;
+            default:               return 0;
+        }
     }
 
     // NVIDIA Ampere to Blackwell
@@ -1751,7 +1756,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
             ggml_cuda_mmq_prec_src1_supported(prec_requested) &&
             ggml_cuda_mmq_get_prec_src1(GGML_TYPE_MXFP4, prec_requested, cc) == GGML_PREC_Q4)
         ? 2*MMQ_FEW_NCOLS : MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS;
-    if (cc == GGML_CUDA_CC_TURING && ncols != MMQ_FEW_NCOLS) {
+    // Turing: the other types are only measured with 8 columns
+    if (cc == GGML_CUDA_CC_TURING && src0->type != GGML_TYPE_IQ4_XS && ncols != MMQ_FEW_NCOLS) {
         return false;
     }
     if (min_ncols == 0 || ncols < min_ncols || ncols > max_ncols) {
