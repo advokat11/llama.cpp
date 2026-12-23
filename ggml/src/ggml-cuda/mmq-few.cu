@@ -35,6 +35,7 @@ static constexpr __host__ __device__ int mmq_few_unit_size_of() {
 // src0 bytes per 256 values, 0 for the types without a few-row decoder.
 static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type) {
     switch (type) {
+        case GGML_TYPE_Q4_0:    return mmq_few_unit_size_of<GGML_TYPE_Q4_0>();
         case GGML_TYPE_Q8_0:    return mmq_few_unit_size_of<GGML_TYPE_Q8_0>();
         case GGML_TYPE_Q3_K:    return mmq_few_unit_size_of<GGML_TYPE_Q3_K>();
         case GGML_TYPE_Q4_K:    return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
@@ -80,12 +81,12 @@ static constexpr __host__ __device__ int mmq_few_nchunks(const ggml_type type, c
 
 // Unaligned rows are padded to an odd number of 16 byte chunks against bank conflicts, for aligned rows the padding costs more than it saves.
 // F8_E4M3: the 8 lanes of each phase of a 16-byte load read 64 bytes from each of 2 adjacent rows, a padding of 64 bytes puts the 2 rows into different banks.
-static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type type, const int nunits_stage) {
+static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type type, const int nunits_stage, const bool padded = true) {
     const int nchunks = mmq_few_nchunks(type, nunits_stage);
     if (type == GGML_TYPE_F8_E4M3) {
         return 16*nchunks + 64;
     }
-    return mmq_few_unaligned(type, nunits_stage) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
+    return padded && mmq_few_unaligned(type, nunits_stage) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
 
 static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
@@ -94,7 +95,7 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
 
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
 static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
-    return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
            type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ||
            type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4;
 }
@@ -113,9 +114,23 @@ static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, con
 #if defined(TURING_MMA_AVAILABLE)
 
 // The src1 fragments of a lane for one unit of 256 values, see quantize.cuh.
+#ifndef CP_ASYNC_AVAILABLE
+// Turing: read src1 right before use, the lower register count lets more blocks run per SM.
+struct mmq_few_y_frag {
+    const int4 * y;
+    __device__ __forceinline__ int4 get_qs(const int j) const { return y[j*WARP_SIZE + threadIdx.x]; }
+    __device__ __forceinline__ int4 get_ds(const int j) const { return y[4*WARP_SIZE + 4*(threadIdx.x % 4) + j]; }
+};
+
+static __device__ __forceinline__ void mmq_few_load_y(mmq_few_y_frag & yf, const int4 * y) {
+    yf.y = y;
+}
+#else
 struct mmq_few_y_frag {
     int4 qs[4];
     int4 ds[4];
+    __device__ __forceinline__ int4 get_qs(const int j) const { return qs[j]; }
+    __device__ __forceinline__ int4 get_ds(const int j) const { return ds[j]; }
 };
 
 static __device__ __forceinline__ void mmq_few_load_y(mmq_few_y_frag & yf, const int4 * y) {
@@ -128,6 +143,7 @@ static __device__ __forceinline__ void mmq_few_load_y(mmq_few_y_frag & yf, const
         yf.ds[j] = y[4*WARP_SIZE + 4*(threadIdx.x % 4) + j];
     }
 }
+#endif
 
 // The src1 fragments of a lane for NVFP4 with 4-bit src1, see MMQ_FEW_FP4_INT4: the B fragments of the 4 blocks of 64 values and the scales of column g.
 struct mmq_few_y_fp4 {
@@ -156,23 +172,26 @@ static __device__ __forceinline__ void mmq_few_load_y(mmq_few_y_f16 & yf, const 
 }
 
 static __device__ __forceinline__ int2 mmq_few_get_b(const mmq_few_y_frag & yf, const int s) {
-    const int4 q = yf.qs[s/2];
+    const int4 q = yf.get_qs(s/2);
     return s % 2 == 0 ? make_int2(q.x, q.y) : make_int2(q.z, q.w);
 }
 
 template <mmq_q8_1_ds_layout ds_layout>
 static __device__ __forceinline__ float2 mmq_few_get_d(const mmq_few_y_frag & yf, const int s) {
     if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-        const float * d = (const float *) &yf.ds[s/2];
+        const int4 dsi = yf.get_ds(s/2);
+        const float * d = (const float *) &dsi;
         return make_float2(d[2*(s % 2) + 0], d[2*(s % 2) + 1]);
     } else {
-        const half2 * ds = (const half2 *) &yf.ds[s/2];
+        const int4 dsi = yf.get_ds(s/2);
+        const half2 * ds = (const half2 *) &dsi;
         return make_float2(__low2float(ds[2*(s % 2) + 0]), __low2float(ds[2*(s % 2) + 1]));
     }
 }
 
 static __device__ __forceinline__ float2 mmq_few_get_sum(const mmq_few_y_frag & yf, const int s) {
-    const half2 * ds = (const half2 *) &yf.ds[s/2];
+    const int4 dsi = yf.get_ds(s/2);
+    const half2 * ds = (const half2 *) &dsi;
     return make_float2(__high2float(ds[2*(s % 2) + 0]), __high2float(ds[2*(s % 2) + 1]));
 }
 
@@ -202,19 +221,37 @@ static __device__ __forceinline__ tile<16, 8, int> mmq_few_mma_k16(const int (&a
     return C;
 }
 
+#ifndef CP_ASYNC_AVAILABLE
+// Turing converts int to float at 1/4 of the FMA rate. For |c| < 2^22 the bits of c + 0x4B400000 are the float c + 1.5*2^23.
+static __device__ __forceinline__ float mmq_few_mul_exact(const int c, const float ls, const float ls_offset) {
+    return __fmaf_rn(__int_as_float(c + 0x4B400000), ls, ls_offset);
+}
+#endif
+
 // sum_d += d * (C * ls) of sub-block s for all column groups, ls are the src0 row scales
 template <ggml_type type, int ncg, typename scale_t>
 static __device__ __forceinline__ void mmq_few_mma_add(
         const int (&lo)[2], const int (&hi)[2], const scale_t (&ls)[2], const mmq_few_y_frag (&yf)[ncg], const int s, float (&sum_d)[ncg][4]) {
+#ifndef CP_ASYNC_AVAILABLE
+    const float lsf[2] = {float(ls[0]), float(ls[1])};
+    const float lsm[2] = {-12582912.0f*lsf[0], -12582912.0f*lsf[1]};
+#endif
 #pragma unroll
     for (int c = 0; c < ncg; ++c) {
         const tile<16, 8, int> C = mmq_few_mma(lo, hi, mmq_few_get_b(yf[c], s));
 
         const float2 d = mmq_few_get_d<mmq_few_ds_layout(type)>(yf[c], s);
+#ifndef CP_ASYNC_AVAILABLE
+        sum_d[c][0] += d.x * mmq_few_mul_exact(C.x[0], lsf[0], lsm[0]);
+        sum_d[c][1] += d.y * mmq_few_mul_exact(C.x[1], lsf[0], lsm[0]);
+        sum_d[c][2] += d.x * mmq_few_mul_exact(C.x[2], lsf[1], lsm[1]);
+        sum_d[c][3] += d.y * mmq_few_mul_exact(C.x[3], lsf[1], lsm[1]);
+#else
         sum_d[c][0] += d.x * float(C.x[0]*ls[0]);
         sum_d[c][1] += d.y * float(C.x[1]*ls[0]);
         sum_d[c][2] += d.x * float(C.x[2]*ls[1]);
         sum_d[c][3] += d.y * float(C.x[3]*ls[1]);
+#endif
     }
 }
 
@@ -460,7 +497,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char * const
     mmq_few_add_scaled(sum, d, sum_d);
 }
 
-// Q8_0, IQ4_NL and MXFP4 have a block with its own scale per 32 values.
+// Q4_0, Q8_0, IQ4_NL and MXFP4 have a block with its own scale per 32 values.
 template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
     const int t = threadIdx.x % 4;
@@ -476,6 +513,13 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * 
                 const block_q8_0 * bx = (const block_q8_0 *) x[r] + s;
                 lo[r] = get_int_b2(bx->qs,      t);
                 hi[r] = get_int_b2(bx->qs + 16, t);
+                d[r]  = __half2float(bx->d);
+            } else if constexpr (type == GGML_TYPE_Q4_0) {
+                const block_q4_0 * bx = (const block_q4_0 *) x[r] + s;
+                const int q = get_int_b2(bx->qs, t);
+                // subtract 8 from each byte, the set high bits stop the borrow
+                lo[r] = ((( q       & 0x0F0F0F0F) | 0x80808080) - 0x08080808) ^ 0x80808080;
+                hi[r] = ((((q >> 4) & 0x0F0F0F0F) | 0x80808080) - 0x08080808) ^ 0x80808080;
                 d[r]  = __half2float(bx->d);
             } else if constexpr (type == GGML_TYPE_IQ4_NL) {
                 const block_iq4_nl * bx = (const block_iq4_nl *) x[r] + s;
@@ -677,7 +721,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_f8(const char * const (&x
 
 template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
-    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4) {
+    if constexpr (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4) {
         mmq_few_vec_dot_q8_0_iq4_nl<type, ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_Q3_K) {
         mmq_few_vec_dot_q3_K<ncg>(x, yf, sum);
@@ -755,16 +799,18 @@ static __global__ void mul_mat_q_few(
     constexpr int  unit_size    = mmq_few_unit_size(type);
     constexpr int  nrows        = nmt*MMQ_FEW_NROWS;
 #ifdef CP_ASYNC_AVAILABLE
+    constexpr bool padded       = true;
     constexpr int  nunits_stage = mmq_few_nunits_stage(type, ncg, nmt, fp4);
     constexpr int  nstages      = mmq_few_nstages(type);
 #else
     // Turing copies one unit synchronously and reuses the same shared memory on every iteration.
+    constexpr bool padded       = false;
     constexpr int  nunits_stage = 1;
     constexpr int  nstages      = 1;
 #endif
     constexpr bool unaligned    = mmq_few_unaligned(type, nunits_stage);
     constexpr int  nchunks      = mmq_few_nchunks(type, nunits_stage);
-    constexpr int  sram_stride  = mmq_few_sram_stride(type, nunits_stage);
+    constexpr int  sram_stride  = mmq_few_sram_stride(type, nunits_stage, padded);
     constexpr int  nbytes_stage = nrows*sram_stride;
     constexpr int  ncopies      = nrows*nchunks;
     static_assert(unit_size > 0, "unsupported type");
@@ -1363,7 +1409,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
 
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int nbytes_shared = ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_TURING
-        ? MMQ_FEW_NWARPS*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, 1)
+        ? MMQ_FEW_NWARPS*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, 1, /*padded =*/ false)
         : mmq_few_nbytes_shared(type, ncg, nmt, fp4);
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
 
@@ -1388,6 +1434,9 @@ static int mmq_few_ncg(const int64_t ncols) {
 // With 2 column groups, 32-row tiles halve the src1 loads per src0 byte. With 3 column groups they spill registers.
 // With 4-bit src1 (fp4) there are few src1 loads per unit and the 32-row tiles are slower.
 static int mmq_few_nmt(const ggml_type type, const int ncg, const int64_t nrows_x, const bool fp4) {
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_TURING) {
+        return 1; // fewer registers, more blocks per SM
+    }
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     return mmq_few_tall_supported(type) && !fp4 && ncg == 2 && nrows_x >= int64_t(nsm)*2*MMQ_FEW_NROWS ? 2 : 1;
 }
@@ -1620,6 +1669,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 
     switch (src0->type) {
+        case GGML_TYPE_Q4_0:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q4_0>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
         case GGML_TYPE_Q8_0:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
@@ -1667,11 +1719,12 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     }
 
     if (cc == GGML_CUDA_CC_TURING && turing_mma_available(cc) && !has_ids) {
-        switch (type) { // tuned on Quadro RTX 6000 (IQ4_XS)
-            case GGML_TYPE_IQ4_XS: return ne00 >= 8*QK_K ? 3 : 0;
+        switch (type) { // tuned on Quadro RTX 6000
+            case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_K:
-            case GGML_TYPE_Q6_K:   return ne00 >= 16*QK_K ? MMQ_FEW_NCOLS : 0;
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_XS: return ne00 >= 8*QK_K ? 3 : 0;
             default:               return 0;
         }
     }
@@ -1679,6 +1732,9 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     // NVIDIA Ampere to Blackwell
     if (!ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
         return 0;
+    }
+    if (type == GGML_TYPE_Q4_0) {
+        return 0; // only tuned on Turing
     }
     // on DGX Spark the kernel needs its L2 prefetch, which is only in the DGX Spark device code
     if (cc == GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10) {
@@ -1756,11 +1812,11 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
             ggml_cuda_mmq_prec_src1_supported(prec_requested) &&
             ggml_cuda_mmq_get_prec_src1(GGML_TYPE_MXFP4, prec_requested, cc) == GGML_PREC_Q4)
         ? 2*MMQ_FEW_NCOLS : MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS;
-    // Turing: the other types are only measured with 8 columns
-    if (cc == GGML_CUDA_CC_TURING && src0->type != GGML_TYPE_IQ4_XS && ncols != MMQ_FEW_NCOLS) {
+    if (min_ncols == 0 || ncols < min_ncols || ncols > max_ncols) {
         return false;
     }
-    if (min_ncols == 0 || ncols < min_ncols || ncols > max_ncols) {
+    // Turing: with few src0 rows most SMs idle, MMVQ is faster up to its max. batch size
+    if (cc == GGML_CUDA_CC_TURING && src0->ne[1] < 1024 && ncols < MMQ_FEW_NCOLS) {
         return false;
     }
     // MUL_MAT: the src1 quantizer launches ne12*ne13 CUDA blocks in z, the limit is 65535
