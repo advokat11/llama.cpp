@@ -89,6 +89,19 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
     return padded && mmq_few_unaligned(type, nunits_stage) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
 
+// Turing, IQ4_XS: the warps of a block load their units as one contiguous piece per row, which has fewer partial cache lines. The other types get slower.
+static constexpr __host__ __device__ bool mmq_few_turing_joint(const ggml_type type) {
+    return type == GGML_TYPE_IQ4_XS;
+}
+
+static constexpr __host__ __device__ int mmq_few_turing_joint_nchunks(const ggml_type type) {
+    return (MMQ_FEW_NWARPS*mmq_few_unit_size(type) + (mmq_few_unaligned(type, 1) ? 14 : 0) + 15)/16;
+}
+
+static constexpr __host__ __device__ int mmq_few_turing_nbytes_shared(const ggml_type type, const int nmt) {
+    return nmt*MMQ_FEW_NROWS*(mmq_few_turing_joint(type) ? 16*mmq_few_turing_joint_nchunks(type) : MMQ_FEW_NWARPS*mmq_few_sram_stride(type, 1, /*padded =*/ false));
+}
+
 static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
     return MMQ_FEW_NWARPS*mmq_few_nstages(type)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4));
 }
@@ -940,7 +953,51 @@ static __global__ void mul_mat_q_few(
 
     float sum[nmt][ncg][4] = {{{0.0f}}};
 
-    for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 += iu_step) {
+#ifndef CP_ASYNC_AVAILABLE
+    constexpr bool joint = mmq_few_turing_joint(type) && !has_ids;
+    if constexpr (joint) {
+        constexpr int nchunks_j = mmq_few_turing_joint_nchunks(type);
+        constexpr int stride_j  = 16*nchunks_j;
+        constexpr int ncopies_j = nrows*nchunks_j;
+        constexpr int nthreads  = nwarps*warp_size;
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+
+        for (int iu0 = 0; iu0 < nunits; iu0 += nwarps) {
+            const int nbytes = min(nwarps, nunits - iu0)*unit_size;
+            __syncthreads();
+#pragma unroll
+            for (int c0 = 0; c0 < ncopies_j; c0 += nthreads) {
+                const int c   = c0 + tid;
+                const int ic  = 16*(c % nchunks_j);
+                const int row = min(row0 + c/nchunks_j, nrows_x - 1);
+                const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*unit_size;
+                const int off = unaligned ? (uintptr_t) src % 16 : 0;
+                if (c < ncopies_j && ic < off + nbytes) {
+                    *(int4 *) (data_mmq_few + (c/nchunks_j)*stride_j + ic) = *(const int4 *) (src - off + ic);
+                }
+            }
+            __syncthreads();
+
+            const int iu = iu0 + threadIdx.y;
+            if (iu < nunits) {
+                load_y(yf[0], iu);
+                const int off_stage = unaligned ? (iu0*unit_size) % 16 : 0;
+#pragma unroll
+                for (int m = 0; m < nmt; ++m) {
+                    const char * const xr[2] = {
+                        data_mmq_few + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 0)*stride_j + (off_row[2*m + 0] + off_stage) % 16 + threadIdx.y*unit_size,
+                        data_mmq_few + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 8)*stride_j + (off_row[2*m + 1] + off_stage) % 16 + threadIdx.y*unit_size,
+                    };
+                    mmq_few_vec_dot<type, ncg>(xr, yf[0], sum[m]);
+                }
+            }
+        }
+    }
+#else
+    constexpr bool joint = false;
+#endif
+
+    for (int iter = 0, iu0 = joint ? nunits : iu_begin; iu0 < nunits; ++iter, iu0 += iu_step) {
         const int iu_load = iu0 + (nstages - 1)*iu_step;
         if (iu_load < nunits) {
             load_stage((iter + nstages - 1) % nstages, iu_load);
@@ -1409,7 +1466,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
 
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int nbytes_shared = ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_TURING
-        ? MMQ_FEW_NWARPS*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, 1, /*padded =*/ false)
+        ? mmq_few_turing_nbytes_shared(type, nmt)
         : mmq_few_nbytes_shared(type, ncg, nmt, fp4);
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
 
@@ -1435,7 +1492,9 @@ static int mmq_few_ncg(const int64_t ncols) {
 // With 4-bit src1 (fp4) there are few src1 loads per unit and the 32-row tiles are slower.
 static int mmq_few_nmt(const ggml_type type, const int ncg, const int64_t nrows_x, const bool fp4) {
     if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_TURING) {
-        return 1; // fewer registers, more blocks per SM
+        // 32-row tiles only if they put all rows into one wave (2 blocks per SM), else the 16-row tiles with fewer registers (3 blocks per SM) are faster
+        const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+        return type == GGML_TYPE_IQ4_XS && ncg == 2 && nrows_x > int64_t(nsm)*MMQ_FEW_NROWS && nrows_x <= int64_t(nsm)*4*MMQ_FEW_NROWS ? 2 : 1;
     }
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     return mmq_few_tall_supported(type) && !fp4 && ncg == 2 && nrows_x >= int64_t(nsm)*2*MMQ_FEW_NROWS ? 2 : 1;
